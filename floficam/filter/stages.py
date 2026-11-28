@@ -18,6 +18,10 @@ return the input array unchanged by object identity at that setting --
 the thing a caller must not rely on is that a *non-zero* setting never
 mutates its input in place; every stage below returns a fresh array
 instead.
+
+Speed-ups here must not change a single output byte: tests/test_exact.py
+holds every stage, preset and a knob fuzz to the frozen v0 copy in
+tests/reference/stages_v0.py.
 """
 from __future__ import annotations
 
@@ -52,19 +56,29 @@ def to_nv12(p: Planes) -> bytes:
 def nv12_to_rgb(p: Planes) -> np.ndarray:
     y, uv = p
     h, w = y.shape
-    u = np.repeat(np.repeat(uv[:, :, 0], 2, axis=0), 2, axis=1)
-    v = np.repeat(np.repeat(uv[:, :, 1], 2, axis=0), 2, axis=1)
+    # Rows in pairs, (h/2, 2, w): each chroma term is computed once per
+    # chroma sample, widened along x only, and broadcast over the row
+    # pair -- the same float32 operations, in the same order, as
+    # upsampling U and V to full resolution first, without doing so.
+    c = (y.astype(np.float32) - 16.0).reshape(h // 2, 2, w)
+    d = uv[:, :, 0].astype(np.float32) - 128.0
+    e = uv[:, :, 1].astype(np.float32) - 128.0
 
-    c = y.astype(np.float32) - 16.0
-    d = u.astype(np.float32) - 128.0
-    e = v.astype(np.float32) - 128.0
+    def wide(term: np.ndarray) -> np.ndarray:
+        return np.repeat(term, 2, axis=1)[:, None, :]
 
-    r = 1.164 * c + 1.596 * e
-    g = 1.164 * c - 0.392 * d - 0.813 * e
-    b = 1.164 * c + 2.017 * d
-
-    rgb = np.stack([r, g, b], axis=-1)
-    return np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
+    yc = 1.164 * c
+    out = np.empty((h // 2, 2, w, 3), dtype=np.uint8)
+    channels = (
+        yc + wide(1.596 * e),
+        yc - wide(0.392 * d) - wide(0.813 * e),
+        yc + wide(2.017 * d),
+    )
+    for i, ch in enumerate(channels):
+        ch += 0.5
+        np.clip(ch, 0, 255, out=ch)
+        out[..., i] = ch
+    return out.reshape(h, w, 3)
 
 
 def rgb_to_planes(rgb: np.ndarray) -> Planes:
@@ -91,28 +105,33 @@ def rgb_to_planes(rgb: np.ndarray) -> Planes:
 
 
 def downscale(p: Planes, width: int) -> Planes:
-    """Integer reshape-mean. `width` is one of the five crushed widths;
-    the height always keeps 16:9, so one integer factor covers both
-    planes and both axes."""
+    """Box mean, rounded half up. `width` is one of the five crushed
+    widths; the height always keeps 16:9, so one integer factor covers
+    both planes and both axes."""
     y, uv = p
-    h0, w0 = y.shape
+    w0 = y.shape[1]
     if width == w0:
         return p
     factor = w0 // width
-    height = h0 // factor
-
-    y_out = _reshape_mean(y, height, width, factor)
-    uh, uw = height // 2, width // 2
-    uv_out = np.empty((uh, uw, 2), dtype=np.uint8)
-    uv_out[:, :, 0] = _reshape_mean(uv[:, :, 0], uh, uw, factor)
-    uv_out[:, :, 1] = _reshape_mean(uv[:, :, 1], uh, uw, factor)
-    return y_out, uv_out
+    return _box_mean(y, factor), _box_mean(uv, factor)
 
 
-def _reshape_mean(plane: np.ndarray, out_h: int, out_w: int, factor: int) -> np.ndarray:
-    reshaped = plane.reshape(out_h, factor, out_w, factor).astype(np.float32)
-    mean = reshaped.mean(axis=(1, 3))
-    return np.clip(mean + 0.5, 0, 255).astype(np.uint8)
+def _box_mean(plane: np.ndarray, factor: int) -> np.ndarray:
+    """Mean of each `factor`x`factor` block over the first two axes, in
+    integers: a uint16 sum of strided slices (at most 8*8*255 + 32), then
+    `(sum + n//2) // n`. Equal to the float `floor(mean + 0.5)` it
+    replaces: for n = 4, 16, 64 the float mean is exact and a .5 tie
+    rounds up in both; for n = 25 there are no ties, and the nearest
+    (12/25, 13/25) sit 1/50 away from one, far beyond float32 error."""
+    acc = plane[0::factor, 0::factor].astype(np.uint16)
+    for dy in range(factor):
+        for dx in range(factor):
+            if dy or dx:
+                acc += plane[dy::factor, dx::factor]
+    n = factor * factor
+    acc += n // 2
+    acc //= n
+    return acc.astype(np.uint8)
 
 
 def upscale(p: Planes, mode: str) -> Planes:
@@ -125,14 +144,26 @@ def upscale(p: Planes, mode: str) -> Planes:
 
     if mode == "blocky":
         factor = 1280 // w0
-        y_out = np.repeat(np.repeat(y, factor, axis=0), factor, axis=1)
-        uv_out = np.repeat(np.repeat(uv, factor, axis=0), factor, axis=1)
+        y_out = _blocks(y, factor)
+        uv_out = _blocks(uv, factor)
     elif mode == "soft":
         y_out = np.clip(_bilinear(y, 720, 1280) + 0.5, 0, 255).astype(np.uint8)
         uv_out = np.clip(_bilinear(uv, 360, 640) + 0.5, 0, 255).astype(np.uint8)
     else:
         raise ValueError(f"upscale: unknown mode {mode!r}")
     return y_out, uv_out
+
+
+def _blocks(arr: np.ndarray, factor: int) -> np.ndarray:
+    """Nearest-neighbour enlarge by `factor` on the first two axes: widen
+    each row once, then broadcast whole rows `factor` times (long
+    contiguous copies, where repeating each pixel along both axes would
+    copy a few bytes at a time)."""
+    wide = np.repeat(arr, factor, axis=1)
+    h = arr.shape[0]
+    out = np.empty((h, factor) + wide.shape[1:], dtype=arr.dtype)
+    out[...] = wide[:, None]
+    return out.reshape((h * factor,) + wide.shape[1:])
 
 
 def _bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
@@ -251,9 +282,15 @@ def _palette_lut(name: str) -> np.ndarray:
 
 
 def _apply_palette(rgb: np.ndarray, name: str) -> np.ndarray:
-    lut = _palette_lut(name)
-    idx = np.clip((rgb / 8.0).astype(np.intp), 0, 31)
-    return lut[idx[..., 0], idx[..., 1], idx[..., 2]]
+    """`rgb` is float, already clipped to [0, 255]: truncating it to
+    uint8 and shifting right by 3 is `floor(rgb / 8)`, and the three bin
+    numbers pack into one index into the flattened LUT."""
+    lut = _palette_lut(name).reshape(-1, 3)
+    q = rgb.astype(np.uint8) >> 3
+    idx = q[..., 0].astype(np.uint16) << 10
+    idx |= q[..., 1].astype(np.uint16) << 5
+    idx |= q[..., 2]
+    return lut[idx]
 
 
 # --- ordered (Bayer) dither ------------------------------------------------
@@ -433,7 +470,12 @@ class Interlace:
 class Grain:
     """Luma noise from a precomputed 256x256 tile, rolled by a random
     offset each call and tiled to cover the frame. A no-op at
-    `amount == 0`."""
+    `amount == 0`.
+
+    The tile is tiled (one tile spare in each axis) and scaled by
+    `amount` once per frame size; a roll by (oy, ox) is then the window
+    starting at ((-oy) % 256, (-ox) % 256) of that, so each call is a
+    slice rather than a roll, a tile and a multiply."""
 
     _TILE_SIZE = 256
     _TILE_RANGE = 64  # tile values in [-64, 64]; `amount` scales it down
@@ -447,22 +489,31 @@ class Grain:
             size=(self._TILE_SIZE, self._TILE_SIZE),
             dtype=np.int16,
         )
+        self._scaled: np.ndarray | None = None  # float32 noise * amount
+
+    def _noise_field(self, h: int, w: int) -> np.ndarray:
+        t = self._TILE_SIZE
+        need = (-(-h // t) + 1) * t, (-(-w // t) + 1) * t
+        if self._scaled is None or self._scaled.shape != need:
+            reps = need[0] // t, need[1] // t
+            self._scaled = np.tile(self._tile, reps).astype(np.float32) * self._amount
+        return self._scaled
 
     def apply(self, p: Planes) -> Planes:
         y, uv = p
         if self._amount == 0.0:
             return p
         h, w = y.shape
-        off_y = int(self._rng.integers(0, self._TILE_SIZE))
-        off_x = int(self._rng.integers(0, self._TILE_SIZE))
-        tile = np.roll(self._tile, (off_y, off_x), axis=(0, 1))
-        reps_h = -(-h // self._TILE_SIZE)
-        reps_w = -(-w // self._TILE_SIZE)
-        noise = np.tile(tile, (reps_h, reps_w))[:h, :w].astype(np.float32)
-        y_out = np.clip(
-            y.astype(np.float32) + noise * self._amount + 0.5, 0, 255
-        ).astype(np.uint8)
-        return y_out, uv
+        t = self._TILE_SIZE
+        off_y = int(self._rng.integers(0, t))
+        off_x = int(self._rng.integers(0, t))
+        sy, sx = (-off_y) % t, (-off_x) % t
+        noise = self._noise_field(h, w)[sy : sy + h, sx : sx + w]
+        out = y.astype(np.float32)
+        out += noise
+        out += 0.5
+        np.clip(out, 0, 255, out=out)
+        return out.astype(np.uint8), uv
 
     def reset(self) -> None:
         """No persistent state to drop: each call already draws a fresh
